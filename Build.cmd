@@ -4,7 +4,7 @@ pushd "%~dp0"
 if not exist build-local mkdir build-local
 if not exist dist mkdir dist
 set "flags=-std=c++20 -O2 -static -Wall -Wextra -Wno-missing-field-initializers"
-set "libs=-lshell32 -lole32 -luuid -lshlwapi -lgdiplus -ld2d1 -ldwrite -ldwmapi -lwindowscodecs -lgdi32 -ladvapi32"
+set "libs=-lshell32 -lole32 -luuid -lshlwapi -lgdiplus -ld2d1 -ldwrite -ldwmapi -lwindowscodecs -ld3d11 -ldxgi -ldcomp -lgdi32 -ladvapi32"
 windres -I assets assets/app.rc -O coff -o build-local/app.obj || goto failed
 g++ %flags% -s -municode -mwindows src/main.cpp build-local/app.obj -o dist/GravityDesk.exe %libs% || goto failed
 copy /Y "dist\GravityDesk.exe" "GravityDesk.exe" >nul || goto failed

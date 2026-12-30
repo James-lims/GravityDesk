@@ -38,11 +38,13 @@ int main(int argc,char** argv){
             auto original=positions(desktop); HWND first=nullptr; bool stable=true;
             for(int i=0;i<3;i++){
                 Sleep(i==0?1800:2700);
-                Desktop moved;moved.read();
+                Desktop moved;moved.read(true);
                 int diff=0;
                 for(auto& e:moved.entries)if(original.count(e.key) && !same(original.at(e.key),e.pos))diff++;
                 printf("Moved %d / %zu\n",diff,original.size());
-                HWND layer=FindWindowExW(moved.list,nullptr,L"GravityDesk.Motion.3",nullptr);
+                HWND root=GetAncestor(moved.list,GA_ROOT);
+                HWND layer=FindWindowExW(root,nullptr,L"GravityDesk.Motion.3",nullptr);
+                if(!layer)layer=FindWindowExW(moved.list,nullptr,L"GravityDesk.Motion.3",nullptr);
                 if(!i)first=layer;
                 stable &= first && layer==first && IsWindowVisible(layer) && !diff && moved.entries.size()==original.size();
                 if(!query(moved,true,i==2))throw E_FAIL;

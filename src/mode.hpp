@@ -53,6 +53,7 @@ struct Mode {
     void finish(){
         if(!active)return;
         closing=true;active=false;
+        closeInlineEditor();
         cancelLeft();
         if(layer){
             RevokeDragDrop(layer->hwnd);
@@ -350,19 +351,130 @@ struct Mode {
         if(GetCapture()==layer->hwnd)ReleaseCapture();
         mark();
     }
-    // Explorer owns label editing, including IME, extensions and conflict
-    // handling. Its Edit control is a sibling normally *behind* our canvas.
+    // In transparent pass-through mode d.list is hidden, so we host a native
+    // Win32 EDIT popup (full Chinese IME) and commit via IShellFolder::SetNameOf.
+    // In opaque fallback mode we track Explorer's own sibling Edit control.
     HWND editor{};
-    std::wstring editing,renameFrom;
+    bool ownEditor=false;
+    int inlineAction=0;
+    WNDPROC oldEditProc{};
+    HFONT editFont{};
+    std::wstring editing,editInitial,renameFrom;
     POINT createAt{},nativeSlot{};
     ULONGLONG createUntil=0,renameUntil=0;
     Body beforeRename{};
+    static LRESULT CALLBACK editProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+        auto* m=reinterpret_cast<Mode*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        if(m && msg==WM_KEYDOWN){
+            if(wp==VK_RETURN){m->inlineAction=1;return 0;}
+            if(wp==VK_ESCAPE){m->inlineAction=-1;return 0;}
+            if(wp=='A' && GetKeyState(VK_CONTROL)<0){SendMessageW(h,EM_SETSEL,0,-1);return 0;}
+        }
+        if(m && msg==WM_CHAR && (wp==VK_RETURN || wp==VK_ESCAPE))return 0;
+        if(m && msg==WM_KILLFOCUS && !m->inlineAction)m->inlineAction=1;
+        return m && m->oldEditProc ? CallWindowProcW(m->oldEditProc,h,msg,wp,lp) : DefWindowProcW(h,msg,wp,lp);
+    }
+    void closeInlineEditor(){
+        if(ownEditor && editor && IsWindow(editor)){
+            SetWindowLongPtrW(editor,GWLP_USERDATA,0);
+            DestroyWindow(editor);
+        }
+        if(editFont){DeleteObject(editFont);editFont=nullptr;}
+        if(ownEditor){editor=nullptr;ownEditor=false;inlineAction=0;oldEditProc=nullptr;}
+    }
+    void cancelInlineEditor(){
+        if(!ownEditor)return;
+        inlineAction=-1;
+        trackEditor(GetTickCount64());
+    }
     void editLabel(int i){
         if(i<0 || i>=int(d.entries.size()))return;
-        PCUITEMID_CHILD item=ILFindLastID(d.entries[i].id.get());
-        d.folder->SelectAndPositionItems(1,&item,nullptr,SVSI_EDIT|SVSI_FOCUSED|SVSI_DESELECTOTHERS);
+        if(!(layer && layer->transparent)){
+            PCUITEMID_CHILD item=ILFindLastID(d.entries[i].id.get());
+            d.folder->SelectAndPositionItems(1,&item,nullptr,SVSI_EDIT|SVSI_FOCUSED|SVSI_DESELECTOTHERS);
+            return;
+        }
+        closeInlineEditor();
+        auto& e=d.entries[i];
+        PWSTR raw{};
+        if(FAILED(SHGetNameFromIDList(e.id.get(),SIGDN_PARENTRELATIVEEDITING,&raw)) || !raw)
+            if(FAILED(SHGetNameFromIDList(e.id.get(),SIGDN_NORMALDISPLAY,&raw)) || !raw)return;
+        Owned<wchar_t> label(raw);
+        auto& b=w.bodies[i];
+        if(GetTickCount64()<createUntil){
+            b=makeBody(d,{createAt.x-d.size/2,createAt.y-d.size/2});
+            b.clamp();createUntil=0;
+        }
+        b.grab();b.pinned=false;b.anchored=true;b.sampled=false;
+        editing=e.key;editInitial=raw;inlineAction=0;
+        layer->selected={editing};mark(false);w.releaseUnsupported();w.wake();
+        float sc=layer->scale;
+        LONG width=LONG(std::max<float>(float(layer->cell.x)+28.f*sc,124.f*sc));
+        LONG height=LONG(std::round(24.f*sc));
+        auto lx=LONG(std::clamp(b.x-width*.5f,b.wall.left,std::max(b.wall.left,b.wall.right-width)));
+        auto ly=LONG(std::clamp(b.y-b.h*.5f+d.size+3,b.wall.top,std::max(b.wall.top,b.wall.bottom-height)));
+        POINT sp{lx,ly};ClientToScreen(d.list,&sp);
+        editor=CreateWindowExW(WS_EX_TOOLWINDOW,L"EDIT",raw,
+            WS_POPUP|WS_BORDER|WS_VISIBLE|ES_CENTER|ES_AUTOHSCROLL,
+            sp.x,sp.y,width,height,layer->hwnd,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!editor){b.anchored=false;editing.clear();return;}
+        ownEditor=true;
+        editFont=CreateFontW(-LONG(std::round(12*sc)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,
+            DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,
+            DEFAULT_PITCH|FF_DONTCARE,L"Microsoft YaHei UI");
+        if(editFont)SendMessageW(editor,WM_SETFONT,WPARAM(editFont),TRUE);
+        SetWindowLongPtrW(editor,GWLP_USERDATA,LONG_PTR(this));
+        oldEditProc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(editor,GWLP_WNDPROC,LONG_PTR(editProc)));
+        int selEnd=int(editInitial.size());
+        DWORD attrs=GetFileAttributesW(e.key.c_str());
+        if(attrs==INVALID_FILE_ATTRIBUTES || !(attrs&FILE_ATTRIBUTE_DIRECTORY)){
+            auto dot=editInitial.find_last_of(L'.');
+            if(dot!=std::wstring::npos && dot>0)selEnd=int(dot);
+        }
+        SetForegroundWindow(editor);
+        SetFocus(editor);
+        SendMessageW(editor,EM_SETSEL,0,selEnd);
     }
     void trackEditor(ULONGLONG now){
+        if(ownEditor){
+            if(!editor || !IsWindow(editor))inlineAction=-1;
+            if(!inlineAction)return;
+            int action=inlineAction;
+            std::wstring nextName;
+            if(action>0 && editor && IsWindow(editor)){
+                int len=GetWindowTextLengthW(editor);
+                if(len>0){
+                    nextName.resize(len);
+                    GetWindowTextW(editor,nextName.data(),len+1);
+                }
+            }
+            closeInlineEditor();
+            int old=index(editing);
+            std::wstring oldKey=editing;
+            std::wstring prevName=editInitial;
+            editing.clear();editInitial.clear();
+            if(old>=0){
+                auto& b=w.bodies[old];
+                b.anchored=b.resting=false;
+                beforeRename=b;nativeSlot=d.entries[old].pos;
+                if(action>0 && !nextName.empty() && nextName!=prevName){
+                    ComPtr<IShellFolder> parent;
+                    if(SUCCEEDED(d.folder->GetFolder(IID_PPV_ARGS(&parent)))){
+                        PCUITEMID_CHILD child=ILFindLastID(d.entries[old].id.get());
+                        PITEMID_CHILD renamedId=nullptr;
+                        shellBusy=true;
+                        HRESULT hr=parent->SetNameOf(layer->hwnd,child,nextName.c_str(),SHGDN_INFOLDER,&renamedId);
+                        shellBusy=false;
+                        if(renamedId)CoTaskMemFree(renamedId);
+                        if(SUCCEEDED(hr)){
+                            renameFrom=oldKey;renameUntil=now+2000;
+                        }
+                    }
+                }
+                w.wake();refreshAt=0;
+            }
+            return;
+        }
         auto h=FindWindowExW(d.list,nullptr,L"Edit",nullptr);
         if(h && !IsWindowVisible(h))h=nullptr;
         if(!h && !editor)return;
@@ -497,7 +609,7 @@ struct Mode {
     POINT local(POINT p)const{ScreenToClient(d.list,&p);return p;}
     bool onDesktop(POINT screen)const{
         HWND under=WindowFromPoint(screen);
-        return under==d.list || under==d.view || IsChild(d.list,under);
+        return (layer && under==layer->hwnd) || under==d.list || under==d.view || IsChild(d.list,under);
     }
     int index(const std::wstring& key)const{
         for(int i=0;i<int(d.entries.size());i++)if(d.entries[i].key==key)return i;
@@ -507,7 +619,7 @@ struct Mode {
     Icon pendingIcon;
     void sync(ULONGLONG now){
         Desktop next;
-        next.read();
+        next.read(layer && layer->transparent);
         if(leftActive() || held>=0 || closing)return;
         if(d.list!=next.list || !EqualRect(&d.bounds,&next.bounds)){closing=true;return;}
 
@@ -543,9 +655,8 @@ struct Mode {
             if(indexOrderChanged || dirty || !refreshAt){layer->hover=-1;layer->rebuild(d);cacheKinds();}
         }
         if(dirty){w.releaseUnsupported();w.wake();prev=Clock::now();remainder=0;}
-        if(now<createUntil && added>=0 && !FindWindowExW(d.list,nullptr,L"Edit",nullptr)){
-            int focus=int(SendMessageW(d.list,LVM_GETNEXTITEM,WPARAM(-1),LVNI_FOCUSED));
-            if(focus==added || focus<0)editLabel(added);
+        if(now<createUntil && added>=0 && !editor && !FindWindowExW(d.list,nullptr,L"Edit",nullptr)){
+            editLabel(added);
         }
         confirmRecycle(now);
         refreshAt=now+(now<createUntil?45:150);nextFullScan=now+6000;
@@ -581,7 +692,7 @@ struct Mode {
     }
     void stepInput(POINT p,bool down,bool right,bool middle){
         if(shellBusy)return;
-        if(!IsWindow(d.list) || !IsWindowVisible(d.list) || !IsWindow(layer->hwnd)){closing=true;return;}
+        if(!IsWindow(d.list) || (!(layer && layer->transparent) && !IsWindowVisible(d.list)) || !IsWindow(layer->hwnd)){closing=true;return;}
         ULONGLONG now=GetTickCount64();
         fx.frame();
         if(leftActive()){

@@ -2,7 +2,10 @@
 #include "layout.hpp"
 #include "context.hpp"
 #include "wallpaper.hpp"
-#include <d2d1.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
 #include <dwrite.h>
 #include <wincodec.h>
 #include <dwmapi.h>
@@ -19,10 +22,21 @@ inline BOOL CALLBACK monitorProc(HMONITOR mon,HDC,LPRECT,LPARAM data) {
 }
 
 struct MotionLayer {
-    ComPtr<ID2D1Factory> d2;
+    ComPtr<ID2D1Factory1> d2;
     ComPtr<IWICImagingFactory> wic;
     ComPtr<IDWriteFactory> write;
     ComPtr<IDWriteTextFormat> font;
+    // DirectComposition transparent GPU pass-through pipeline (zero wallpaper capture).
+    bool transparent=false;
+    ComPtr<ID3D11Device> d3d;
+    ComPtr<ID2D1Device> d2dev;
+    ComPtr<ID2D1DeviceContext> dc;
+    ComPtr<IDXGISwapChain1> swap;
+    ComPtr<IDCompositionDevice> dcomp;
+    ComPtr<IDCompositionTarget> compTarget;
+    ComPtr<IDCompositionVisual> compVisual;
+    ComPtr<ID2D1Bitmap1> swapTarget;
+    // Opaque fallback pipeline when DirectComposition is unavailable.
     ComPtr<ID2D1HwndRenderTarget> canvas;
     ComPtr<ID2D1SolidColorBrush> brush;
     struct Tile { ComPtr<ID2D1Bitmap> image; };
@@ -43,7 +57,12 @@ struct MotionLayer {
         return RectF(float(r.left-origin.x),float(r.top-origin.y),float(r.right-origin.x),float(r.bottom-origin.y));
     }
     WallpaperWatch watcher;
+    ID2D1RenderTarget* rt() const {
+        return transparent ? static_cast<ID2D1RenderTarget*>(dc.Get())
+                           : static_cast<ID2D1RenderTarget*>(canvas.Get());
+    }
     void applyWallpaper(const Wallpaper& source){
+        if(transparent)return;
         std::vector<Background> ready;
         auto mode=source.mode;
         for(const auto& m:source.monitors){
@@ -72,6 +91,7 @@ struct MotionLayer {
         tiled=mode==DWPOS_TILE;dirty=true;
     }
     void refreshWallpaper(){
+        if(transparent)return;
         if(auto update=watcher.take()){
             try{applyWallpaper(*update);}catch(HRESULT){ /* retain the old canvas */ }
         }
@@ -100,17 +120,19 @@ struct MotionLayer {
         check(converted->Initialize(source.Get(),GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom));
         ComPtr<ID2D1Bitmap> out;
-        check(canvas->CreateBitmapFromWicBitmap(converted.Get(),&out));
+        check(rt()->CreateBitmapFromWicBitmap(converted.Get(),&out));
         return out;
     }
-    void init(HWND win,const Desktop& d) {
+    void initCommon(const Desktop& d) {
         origin={}; ClientToScreen(d.list,&origin);
         scale=GetDpiForWindow(d.list)/96.f;
         line=std::round(20*scale);
         iconSize=d.size;
+        displays.clear();
         EnumDisplayMonitors(nullptr,nullptr,monitorProc,reinterpret_cast<LPARAM>(&displays));
         if(displays.empty()) throw E_HANDLE;
-        check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,d2.GetAddressOf()));
+        check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,__uuidof(ID2D1Factory1),
+            reinterpret_cast<void**>(d2.GetAddressOf())));
         check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic)));
         check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(write.GetAddressOf())));
         check(write->CreateTextFormat(L"Microsoft YaHei UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
@@ -122,9 +144,54 @@ struct MotionLayer {
         check(write->CreateEllipsisTrimmingSign(font.Get(),&sign));
         DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER,0,0};
         font->SetTrimming(&trim,sign.Get());
+    }
+    bool tryInitDComp(HWND win,const Desktop& d){
+        try{
+            UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,flags,nullptr,0,
+                D3D11_SDK_VERSION,&d3d,nullptr,nullptr));
+            ComPtr<IDXGIDevice> dxgi;check(d3d.As(&dxgi));
+            check(d2->CreateDevice(dxgi.Get(),&d2dev));
+            check(d2dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc));
+            dc->SetDpi(96.f,96.f);
+            ComPtr<IDXGIAdapter> adapter;check(dxgi->GetAdapter(&adapter));
+            ComPtr<IDXGIFactory2> factory;check(adapter->GetParent(IID_PPV_ARGS(&factory)));
+            DXGI_SWAP_CHAIN_DESC1 scd{};
+            scd.Width=std::max<LONG>(1,d.bounds.right);
+            scd.Height=std::max<LONG>(1,d.bounds.bottom);
+            scd.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+            scd.SampleDesc.Count=1;
+            scd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            scd.BufferCount=2;
+            scd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            scd.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
+            check(factory->CreateSwapChainForComposition(dxgi.Get(),&scd,nullptr,&swap));
+            check(DCompositionCreateDevice(dxgi.Get(),IID_PPV_ARGS(&dcomp)));
+            check(dcomp->CreateTargetForHwnd(win,TRUE,&compTarget));
+            check(dcomp->CreateVisual(&compVisual));
+            check(compVisual->SetContent(swap.Get()));
+            check(compTarget->SetRoot(compVisual.Get()));
+            check(dcomp->Commit());
+            ComPtr<IDXGISurface> surface;check(swap->GetBuffer(0,IID_PPV_ARGS(&surface)));
+            auto bp=BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET|D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
+            check(dc->CreateBitmapFromDxgiSurface(surface.Get(),&bp,&swapTarget));
+            dc->SetTarget(swapTarget.Get());
+            check(dc->CreateSolidColorBrush(ColorF(0xffffff),&brush));
+            transparent=true;
+            return true;
+        }catch(HRESULT){
+            brush.Reset();swapTarget.Reset();compVisual.Reset();compTarget.Reset();
+            dcomp.Reset();swap.Reset();dc.Reset();d2dev.Reset();d3d.Reset();
+            transparent=false;
+            return false;
+        }
+    }
+    void initOpaque(HWND win,const Desktop& d){
         auto props=RenderTargetProperties();
         props.dpiX=props.dpiY=96;
-        check(d2->CreateHwndRenderTarget(props,HwndRenderTargetProperties(win,SizeU(d.bounds.right,d.bounds.bottom),D2D1_PRESENT_OPTIONS(D2D1_PRESENT_OPTIONS_IMMEDIATELY|D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS)),&canvas));
+        check(d2->CreateHwndRenderTarget(props,HwndRenderTargetProperties(win,SizeU(d.bounds.right,d.bounds.bottom),
+            D2D1_PRESENT_OPTIONS(D2D1_PRESENT_OPTIONS_IMMEDIATELY|D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS)),&canvas));
         check(canvas->CreateSolidColorBrush(ColorF(0xffffff),&brush));
         Wallpaper key;
         try {
@@ -133,9 +200,10 @@ struct MotionLayer {
             source.decode(wic.Get());applyWallpaper(source);
         }catch(HRESULT){key={};}
         watcher.start(std::move(key));
-
     }
-    HWND hwnd{};
+    HWND hwnd{},listHwnd{},viewHwnd{},rootHwnd{};
+    HANDLE guardProc{};
+    bool listHidden=false;
     static constexpr UINT desktopChange=WM_APP+62;
     ULONG subscription=0;
     bool itemsChanged=false;
@@ -153,11 +221,43 @@ struct MotionLayer {
     void* owner{};
     POINT cell{};
     unsigned frames=0;
+    void startGuard(){
+        if(guardProc || !listHwnd || !rootHwnd)return;
+        wchar_t exe[MAX_PATH]{};
+        if(!GetModuleFileNameW(nullptr,exe,MAX_PATH))return;
+        auto* base=PathFindFileNameW(exe);
+        if(!base || _wcsicmp(base,L"GravityDesk.exe")!=0)return;
+        wchar_t cmd[MAX_PATH+96]{};
+        swprintf_s(cmd,L"\"%ls\" --guard %lu %llx %llx",exe,GetCurrentProcessId(),
+            (unsigned long long)reinterpret_cast<std::uintptr_t>(listHwnd),
+            (unsigned long long)reinterpret_cast<std::uintptr_t>(rootHwnd));
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if(CreateProcessW(exe,cmd,nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)){
+            CloseHandle(pi.hThread);
+            guardProc=pi.hProcess;
+        }
+    }
+    void stopGuard(){
+        if(!guardProc)return;
+        TerminateProcess(guardProc,0);
+        CloseHandle(guardProc);
+        guardProc=nullptr;
+    }
+    void restoreNativeList(){
+        if(listHidden && listHwnd && IsWindow(listHwnd)){
+            ShowWindow(listHwnd,SW_SHOW);
+            if(rootHwnd && IsWindow(rootHwnd))
+                RedrawWindow(rootHwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW|RDW_ALLCHILDREN);
+        }
+        listHidden=false;
+        stopGuard();
+    }
     ~MotionLayer(){
         handoff=nullptr;
         if(subscription)SHChangeNotifyDeregister(subscription);
-
         if(hwnd && IsWindow(hwnd))DestroyWindow(hwnd);
+        restoreNativeList();
     }
     static LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         auto* layer=reinterpret_cast<MotionLayer*>(GetWindowLongPtrW(h,GWLP_USERDATA));
@@ -196,16 +296,32 @@ struct MotionLayer {
     }
     void create(const Desktop& d,void* host,HandOff fn){
         owner=host;handoff=fn;
+        listHwnd=d.list;viewHwnd=d.view;rootHwnd=GetAncestor(d.list,GA_ROOT);
+        initCommon(d);
         WNDCLASSW wc{};
         wc.hInstance=GetModuleHandleW(nullptr);
         wc.lpfnWndProc=proc;wc.lpszClassName=L"GravityDesk.Motion.3";
         wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
         if(!RegisterClassW(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)
             throw HRESULT_FROM_WIN32(GetLastError());
-        hwnd=CreateWindowExW(WS_EX_NOPARENTNOTIFY,wc.lpszClassName,L"",WS_CHILD|WS_CLIPSIBLINGS,
-            0,0,d.bounds.right,d.bounds.bottom,d.list,nullptr,wc.hInstance,this);
-        if(!hwnd)throw HRESULT_FROM_WIN32(GetLastError());
-        init(hwnd,d);
+        // Try DirectComposition pass-through child on WorkerW/Progman so live
+        // wallpapers (e.g. Wallpaper Engine) shine straight through via DWM.
+        POINT pos{0,0};
+        if(rootHwnd)MapWindowPoints(d.list,rootHwnd,&pos,1);
+        if(rootHwnd){
+            hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_NOPARENTNOTIFY,
+                wc.lpszClassName,L"",WS_CHILD|WS_CLIPSIBLINGS,
+                pos.x,pos.y,d.bounds.right,d.bounds.bottom,rootHwnd,nullptr,wc.hInstance,this);
+            if(hwnd && !tryInitDComp(hwnd,d)){
+                DestroyWindow(hwnd);hwnd=nullptr;
+            }
+        }
+        if(!hwnd){
+            hwnd=CreateWindowExW(WS_EX_NOPARENTNOTIFY,wc.lpszClassName,L"",WS_CHILD|WS_CLIPSIBLINGS,
+                0,0,d.bounds.right,d.bounds.bottom,d.list,nullptr,wc.hInstance,this);
+            if(!hwnd)throw HRESULT_FROM_WIN32(GetLastError());
+            initOpaque(hwnd,d);
+        }
         rebuild(d);
         PIDLIST_ABSOLUTE root=nullptr;
         if(SUCCEEDED(SHGetSpecialFolderLocation(nullptr,CSIDL_DESKTOP,&root))){
@@ -223,7 +339,7 @@ struct MotionLayer {
         Owned<wchar_t> label(name);
         ComPtr<ID2D1BitmapRenderTarget> surface;
         float width=float(cell.x),height=float(cell.y);
-        check(canvas->CreateCompatibleRenderTarget(SizeF(width,height),&surface));
+        check(rt()->CreateCompatibleRenderTarget(SizeF(width,height),&surface));
         ComPtr<ID2D1SolidColorBrush> ink;
         check(surface->CreateSolidColorBrush(ColorF(0x000000,.52f),&ink));
         surface->BeginDraw();
@@ -269,23 +385,30 @@ struct MotionLayer {
         dirty=true;
     }
     void hide(){
-        if(!visible)return;
-        visible=false;
-        ShowWindow(hwnd,SW_HIDE);
+        if(visible){
+            visible=false;
+            ShowWindow(hwnd,SW_HIDE);
+        }
+        restoreNativeList();
     }
     void draw(const World& w,float blend,const wchar_t* hint=nullptr,bool armed=false){
         if(icons.size()!=w.bodies.size())throw E_UNEXPECTED;
-        canvas->BeginDraw();
-        canvas->Clear(solid);
-        for(auto& p:papers){
-            canvas->PushAxisAlignedClip(p.clip,D2D1_ANTIALIAS_MODE_ALIASED);
-            if(tiled){
-                auto sz=p.image->GetSize();
-                for(float y=p.clip.top;y<p.clip.bottom;y+=sz.height)
-                    for(float x=p.clip.left;x<p.clip.right;x+=sz.width)
-                        canvas->DrawBitmap(p.image.Get(),RectF(x,y,x+sz.width,y+sz.height));
-            }else canvas->DrawBitmap(p.image.Get(),p.dest);
-            canvas->PopAxisAlignedClip();
+        auto* target=rt();
+        target->BeginDraw();
+        if(transparent){
+            target->Clear(ColorF(0,0.f));
+        }else{
+            target->Clear(solid);
+            for(auto& p:papers){
+                target->PushAxisAlignedClip(p.clip,D2D1_ANTIALIAS_MODE_ALIASED);
+                if(tiled){
+                    auto sz=p.image->GetSize();
+                    for(float y=p.clip.top;y<p.clip.bottom;y+=sz.height)
+                        for(float x=p.clip.left;x<p.clip.right;x+=sz.width)
+                            target->DrawBitmap(p.image.Get(),RectF(x,y,x+sz.width,y+sz.height));
+                }else target->DrawBitmap(p.image.Get(),p.dest);
+                target->PopAxisAlignedClip();
+            }
         }
         for(int pass=0;pass<2;pass++) for(size_t i=0;i<icons.size();++i){
             const Body& b=w.bodies[i];
@@ -299,46 +422,59 @@ struct MotionLayer {
             float squash=b.impact*.105f;
             auto pivot=Point2F(cx,std::lerp(y+iconSize*.65f,cy+b.channelSide*b.h*.5f,std::min(1.f,b.flatten*8)));
             float zoom=b.pinned?1.09f:1.f;
-            canvas->SetTransform(Matrix3x2F::Scale((zoom+squash)*(1-b.squeeze),(zoom-squash)*(1-b.flatten),pivot)*Matrix3x2F::Rotation(tilt,pivot));
+            target->SetTransform(Matrix3x2F::Scale((zoom+squash)*(1-b.squeeze),(zoom-squash)*(1-b.flatten),pivot)*Matrix3x2F::Rotation(tilt,pivot));
             if(marked[i] || i==size_t(hover)){
                 auto rect=RoundedRect(RectF(x+1,y+1,x+cell.x-1,y+cell.y-1),5,5);
                 brush->SetColor(ColorF(0x8dcfff,marked[i]?.43f:.20f));
-                canvas->FillRoundedRectangle(rect,brush.Get());
+                target->FillRoundedRectangle(rect,brush.Get());
                 brush->SetColor(ColorF(0xe7f5ff,.72f));
-                canvas->DrawRoundedRectangle(rect,brush.Get(),1);
+                target->DrawRoundedRectangle(rect,brush.Get(),1);
             }
             if(b.pinned){
                 brush->SetColor(ColorF(0x15192b,.34f));
-                canvas->FillRoundedRectangle(RoundedRect(RectF(x,y,x+cell.x,y+cell.y),9,9),brush.Get());
+                target->FillRoundedRectangle(RoundedRect(RectF(x,y,x+cell.x,y+cell.y),9,9),brush.Get());
             }
-            canvas->DrawBitmap(icons[i],RectF(x,y,x+cell.x,y+cell.y));
+            target->DrawBitmap(icons[i],RectF(x,y,x+cell.x,y+cell.y));
         }
-        canvas->SetTransform(Matrix3x2F::Identity());
+        target->SetTransform(Matrix3x2F::Identity());
         if(boxing){
             auto rect=RectF(box.left,box.top,box.right,box.bottom);
-            brush->SetColor(ColorF(0x3399ff,.24f));canvas->FillRectangle(rect,brush.Get());
-            brush->SetColor(ColorF(0x4eaaff));canvas->DrawRectangle(rect,brush.Get());
+            brush->SetColor(ColorF(0x3399ff,.24f));target->FillRectangle(rect,brush.Get());
+            brush->SetColor(ColorF(0x4eaaff));target->DrawRectangle(rect,brush.Get());
         }
         if(hint && w.passThrough>=0){
             const Body& t=w.bodies[w.passThrough];
             float cy=t.y-t.h*.5f+iconSize*.5f+2,r=iconSize*.62f;
             brush->SetColor(ColorF(armed?0x73ffc7:0xffffff,.98f));
-            canvas->DrawEllipse(Ellipse(Point2F(t.x,cy),r,r),brush.Get(),3*scale);
+            target->DrawEllipse(Ellipse(Point2F(t.x,cy),r,r),brush.Get(),3*scale);
             float width=158*scale;
             float x=std::clamp(t.x-width*.5f,t.wall.left,std::max(t.wall.left,t.wall.right-width));
             float y=cy-r-41*scale;
             if(y<t.wall.top)y=cy+r+9*scale;
             auto card=RectF(x,y,x+width,y+30*scale);
             brush->SetColor(ColorF(armed?0x10654d:0x142039,.96f));
-            canvas->FillRoundedRectangle(RoundedRect(card,8*scale,8*scale),brush.Get());
-            brush->SetColor(ColorF(0xffffff));
+            target->FillRoundedRectangle(RoundedRect(card,8*scale,8*scale),brush.Get());
             brush->SetColor(ColorF(0x74ffcc));
-            canvas->FillRectangle(RectF(card.left+5,card.bottom-3,card.left+5+(width-10)*progress,card.bottom-1),brush.Get());
+            target->FillRectangle(RectF(card.left+5,card.bottom-3,card.left+5+(width-10)*progress,card.bottom-1),brush.Get());
             brush->SetColor(ColorF(0xffffff));card.top+=6*scale;
-            canvas->DrawText(hint,UINT(wcslen(hint)),font.Get(),card,brush.Get());
+            target->DrawText(hint,UINT(wcslen(hint)),font.Get(),card,brush.Get());
         }
-        check(canvas->EndDraw());
+        check(target->EndDraw());
+        if(transparent)check(swap->Present(0,0));
         if(!visible){
+            if(transparent && listHwnd && IsWindow(listHwnd) && !listHidden){
+                // Hide SysListView32 and flush WorkerW's redirection bitmap
+                // BEFORE showing our WS_CLIPSIBLINGS child, otherwise WorkerW's
+                // WS_CLIPCHILDREN prevents erasing stale native icons behind us.
+                startGuard();
+                ShowWindow(listHwnd,SW_HIDE);
+                listHidden=true;
+                if(viewHwnd && IsWindow(viewHwnd))
+                    RedrawWindow(viewHwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW);
+                if(rootHwnd && IsWindow(rootHwnd))
+                    RedrawWindow(rootHwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW);
+                DwmFlush();
+            }
             visible=true;++showCount;
             SetWindowPos(hwnd,HWND_TOP,0,0,0,0,SWP_SHOWWINDOW|SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
         }
@@ -346,5 +482,3 @@ struct MotionLayer {
     }
 };
 }
-
-

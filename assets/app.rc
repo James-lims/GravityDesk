@@ -2,8 +2,8 @@
 1 ICON "gravity.ico"
 1 RT_MANIFEST "app.manifest"
 1 VERSIONINFO
-FILEVERSION 0,9,0,0
-PRODUCTVERSION 0,9,0,0
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
 FILETYPE VFT_APP
 BEGIN
     BLOCK "StringFileInfo"
@@ -12,7 +12,7 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "GravityDesk - Desktop icon gravity\0"
             VALUE "ProductName", "GravityDesk\0"
-            VALUE "FileVersion", "0.9.0\0"
+            VALUE "FileVersion", "1.0.0\0"
             VALUE "OriginalFilename", "GravityDesk.exe\0"
         END
     END

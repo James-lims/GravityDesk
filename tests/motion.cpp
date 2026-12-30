@@ -154,12 +154,12 @@ int main(){
             m.startBox({0,0},0);m.updateBox({m.d.bounds.right,m.d.bounds.bottom});
             require(m.layer->selected.size()==m.d.entries.size());
             m.layer->selected.clear();m.endBox();
-            auto verify=[&](){
-                Desktop d;d.read();require(d.entries.size()==m.layout.original.size());
+            auto verify=[&](bool allowHidden){
+                Desktop d;d.read(allowHidden);require(d.entries.size()==m.layout.original.size());
                 for(auto& e:d.entries)require(same(m.layout.original.at(e.key),e.pos));
                 require(flags(d)==m.layout.originalFlags);
             };
-            verify();m.finish();verify();
+            verify(m.layer->transparent);m.finish();verify(false);
             puts("PASS: persistent layer, live collisions, marquee, original layout unchanged");
             result=0;
         }catch(HRESULT hr){printf("Motion test error %08lx\n",hr);}

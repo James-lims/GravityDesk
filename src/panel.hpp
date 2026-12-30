@@ -124,12 +124,12 @@ struct Panel {
         using namespace art;
         p.grad(228,102,622,155,16,0xf2f6ff,0xe0e8ff);
         p.label(L"GravityDesk",253,124,300,42,27,ink,true,0,L"Segoe UI");
-        p.label(L"版本 0.9.0    ·    Windows x64",253,168,300,26,14,muted);
+        p.label(L"版本 1.0.0    ·    Windows x64",253,168,300,26,14,muted);
         p.label(L"让桌面图标下落、碰撞，再把它们抛起来。",253,201,495,28,14,ink);
         p.scene(577,96);
         p.label(L"后台运行",227,285,370,32,17,ink,true);
         p.label(L"关闭窗口会收起到托盘。点击托盘图标或再次运行程序即可打开主界面。",227,325,625,30,14,muted);
-        p.label(L"自动跟随 Windows 壁纸与轮播。第三方视频壁纸需关闭重力后查看。",227,357,625,30,14,muted);
+        p.label(L"使用透明画布直通透视，原生兼容 Wallpaper Engine 等动态壁纸与系统壁纸。",227,357,625,30,14,muted);
         p.stroke(228,426,850,426,line,1);
         p.label(L"退出 GravityDesk",227,455,350,30,16,ink,true);
         p.label(L"停止重力模拟并移除托盘图标，保留已保存的参数。",227,493,475,27,14,muted);
@@ -164,7 +164,7 @@ void paint(HDC dc){
                 p.symbol(glyph[i],37,y+22,18,color);
                 p.label(names[i],56,y,111,44,15,color,page==id);
             }
-            p.label(L"v0.9.0",100,538,61,44,12,0x8290a7,false,2);
+            p.label(L"v1.0.0",100,538,61,44,12,0x8290a7,false,2);
             p.label(names[page-home],226,43,336,46,25,ink,true);
             add(mini,796,0,44,38);add(hide,840,0,44,38);
             if(over(mini))p.box(796,0,44,38,3,0xf0f3f9);

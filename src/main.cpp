@@ -205,6 +205,24 @@ struct App {
     }
 };
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int){
+    if(!wcsncmp(args,L"--guard ",8)){
+        unsigned long pid=0;
+        unsigned long long listVal=0,rootVal=0;
+        if(swscanf_s(args+8,L"%lu %llx %llx",&pid,&listVal,&rootVal)==3 && pid){
+            if(HANDLE h=OpenProcess(SYNCHRONIZE,FALSE,pid)){
+                WaitForSingleObject(h,INFINITE);
+                CloseHandle(h);
+            }
+            HWND list=reinterpret_cast<HWND>(static_cast<std::uintptr_t>(listVal));
+            HWND root=reinterpret_cast<HWND>(static_cast<std::uintptr_t>(rootVal));
+            if(list && IsWindow(list) && !IsWindowVisible(list)){
+                ShowWindow(list,SW_SHOW);
+                if(root && IsWindow(root))
+                    RedrawWindow(root,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW|RDW_ALLCHILDREN);
+            }
+        }
+        return 0;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(FAILED(OleInitialize(nullptr)))return 1;
     int result=0;

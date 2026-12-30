@@ -57,11 +57,13 @@ struct Context {
         build(d,selection,owner);
         HMENU popup=CreatePopupMenu();
         if(!popup)throw E_FAIL;
+        struct MenuGuard{ HMENU h; ~MenuGuard(){ if(h)DestroyMenu(h); } } guard{popup};
         auto hr=menu->QueryContextMenu(popup,0,1,0x7fff,CMF_NORMAL|CMF_CANRENAME);
-        if(FAILED(hr)){DestroyMenu(popup);throw hr;}
+        if(FAILED(hr))throw hr;
         int id=TrackPopupMenuEx(popup,TPM_RIGHTBUTTON|TPM_RETURNCMD,p.x,p.y,owner,nullptr);
         bool creating=id>0 && selection.empty() && createsItem(popup,id);
-        DestroyMenu(popup);
+        // Keep the HMENU alive across InvokeCommand: Shell's New menu extension
+        // reads submenu item metadata while executing the command.
         if(id>0){
             CMINVOKECOMMANDINFOEX cmd{sizeof(cmd)};
             cmd.fMask=CMIC_MASK_UNICODE|CMIC_MASK_PTINVOKE;
